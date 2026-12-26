@@ -120,6 +120,7 @@ int      partialCount  = 0;
 bool     screenDirty   = false;   // algo mudou (luz, ajustes): redesenhar já
 bool     apMode        = false;   // sem Wi-Fi: rede própria de configuração ativa
 bool     oledOk        = false;   // telinha OLED respondeu no I2C
+uint32_t lastStaRetryMs = 0;      // última tentativa de voltar à rede da casa (no modo configuração)
 String   lastWifiError;           // motivo da última falha de conexão (aparece na página)
 String   visibleNetworks;         // redes 2,4 GHz encontradas na última busca (aparece na página)
 
@@ -316,6 +317,7 @@ void scanNetworks() {
 
 void onWifiDisconnected(WiFiEvent_t event, WiFiEventInfo_t info) {
   uint8_t reason = info.wifi_sta_disconnected.reason;
+  if (reason == WIFI_REASON_ASSOC_LEAVE) return;   // desconexão pedida pelo próprio código
   lastWifiError = String(reason) + " - " + WiFi.disconnectReasonName((wifi_err_reason_t)reason);
   Serial.printf("Wi-Fi caiu/falhou: motivo %s\n", lastWifiError.c_str());
 }
@@ -342,13 +344,43 @@ void connectWiFi() {
     Serial.printf("IP: %s\n", WiFi.localIP().toString().c_str());
     return;
   }
-  // Sem rede: cria a rede de configuração (e continua tentando a rede cadastrada)
-  WiFi.mode(cfg.ssid.length() > 0 ? WIFI_AP_STA : WIFI_AP);
+  startConfigAP();
+}
+
+// Rede de configuração estável: enquanto ela existe, a placa não fica tentando a rede da casa
+// (as tentativas fazem o rádio trocar de canal e a rede some da lista do computador).
+void startConfigAP() {
+  WiFi.setAutoReconnect(false);
+  WiFi.disconnect(true);
+  WiFi.mode(WIFI_AP);
   WiFi.softAP(AP_SSID, AP_PASS);
-  WiFi.setTxPower(WIFI_POWER_8_5dBm);
+  WiFi.setTxPower(WIFI_POWER_19_5dBm);
   apMode = true;
+  lastStaRetryMs = millis();
   Serial.printf("Rede de configuracao: %s / %s -> http://%s\n", AP_SSID, AP_PASS,
                 WiFi.softAPIP().toString().c_str());
+}
+
+// No modo configuração, tenta a rede da casa de novo a cada 2 min, só se ninguém estiver
+// conectado na rede de configuração (para não derrubar quem está ajustando pelo celular/PC)
+void retryHomeWifi() {
+  if (!apMode || cfg.ssid.length() == 0) return;
+  if (millis() - lastStaRetryMs < 120000UL) return;
+  lastStaRetryMs = millis();
+  if (WiFi.softAPgetStationNum() > 0) return;
+
+  Serial.println("Tentando de novo a rede cadastrada...");
+  WiFi.mode(WIFI_AP_STA);
+  WiFi.begin(cfg.ssid.c_str(), cfg.pass.c_str());
+  WiFi.setTxPower(WIFI_POWER_8_5dBm);
+  for (int i = 0; i < 40 && WiFi.status() != WL_CONNECTED; i++) {
+    delay(250);
+    server.handleClient();
+  }
+  if (WiFi.status() != WL_CONNECTED) {
+    Serial.println("  nao conectou; volta para a rede de configuracao");
+    startConfigAP();
+  }
 }
 
 void updateWeather() {
@@ -776,10 +808,13 @@ void loop() {
   server.handleClient();
 
   // Estava sem rede e a rede cadastrada voltou: desliga a rede de configuração
+  retryHomeWifi();
   if (apMode && WiFi.status() == WL_CONNECTED) {
     WiFi.softAPdisconnect(true);
     WiFi.mode(WIFI_STA);
+    WiFi.setAutoReconnect(true);
     apMode = false;
+    Serial.printf("Conectado! IP: %s\n", WiFi.localIP().toString().c_str());
     screenDirty = true;
     updateOled();
   }
