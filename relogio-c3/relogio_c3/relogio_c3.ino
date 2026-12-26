@@ -730,12 +730,6 @@ void setup() {
 
   // Telinha OLED: só usa se ela responder no I2C (evita a enxurrada de erros "i2c transmit failed")
   Wire.begin(OLED_SDA, OLED_SCL);
-  Serial.print("I2C (OLED) nos pinos SDA=5/SCL=6, enderecos encontrados:");
-  for (uint8_t addr = 1; addr < 127; addr++) {
-    Wire.beginTransmission(addr);
-    if (Wire.endTransmission() == 0) Serial.printf(" 0x%02X", addr);
-  }
-  Serial.println();
   Wire.beginTransmission(0x3C);
   oledOk = (Wire.endTransmission() == 0);
   Serial.println(oledOk ? "OLED: OK" : "OLED: nao encontrado (segue sem a telinha)");
