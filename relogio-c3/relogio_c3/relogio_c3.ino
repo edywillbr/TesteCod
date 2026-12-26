@@ -119,6 +119,9 @@ int      lastMinute    = -1;
 int      partialCount  = 0;
 bool     screenDirty   = false;   // algo mudou (luz, ajustes): redesenhar já
 bool     apMode        = false;   // sem Wi-Fi: rede própria de configuração ativa
+bool     oledOk        = false;   // telinha OLED respondeu no I2C
+String   lastWifiError;           // motivo da última falha de conexão (aparece na página)
+String   visibleNetworks;         // redes 2,4 GHz encontradas na última busca (aparece na página)
 
 int           lampLevel       = 0;     // 0 = apagada, 1 = 80%, 2 = 100%
 int           lampLevelBefore = 0;
@@ -292,12 +295,42 @@ void handleButtons() {
 }
 
 // ---------- Rede ----------
+// Lista as redes que a placa enxerga (só 2,4 GHz) e diz se a rede cadastrada está entre elas
+void scanNetworks() {
+  int n = WiFi.scanNetworks();
+  visibleNetworks = "";
+  bool found = false;
+  Serial.printf("Redes encontradas: %d\n", n);
+  for (int i = 0; i < n && i < 15; i++) {
+    String ssid = WiFi.SSID(i);
+    Serial.printf("  %-32s sinal %d dBm  canal %d\n", ssid.c_str(), WiFi.RSSI(i), WiFi.channel(i));
+    visibleNetworks += ssid + " (" + String(WiFi.RSSI(i)) + " dBm)\n";
+    if (ssid == cfg.ssid) found = true;
+  }
+  WiFi.scanDelete();
+  if (cfg.ssid.length() > 0 && !found) {
+    lastWifiError = "a rede \"" + cfg.ssid + "\" nao apareceu na busca (5 GHz? longe? nome errado?)";
+    Serial.println("ATENCAO: " + lastWifiError);
+  }
+}
+
+void onWifiDisconnected(WiFiEvent_t event, WiFiEventInfo_t info) {
+  uint8_t reason = info.wifi_sta_disconnected.reason;
+  lastWifiError = String(reason) + " - " + WiFi.disconnectReasonName((wifi_err_reason_t)reason);
+  Serial.printf("Wi-Fi caiu/falhou: motivo %s\n", lastWifiError.c_str());
+}
+
 void connectWiFi() {
   WiFi.setHostname(HOSTNAME);
+  WiFi.onEvent(onWifiDisconnected, ARDUINO_EVENT_WIFI_STA_DISCONNECTED);
   if (cfg.ssid.length() > 0) {
     WiFi.mode(WIFI_STA);
     WiFi.setAutoReconnect(true);
+    scanNetworks();
     WiFi.begin(cfg.ssid.c_str(), cfg.pass.c_str());
+    // As placas C3 "mini" têm antena pequena e mal ajustada: em potência alta muitas não
+    // conseguem conectar no roteador. 8,5 dBm resolve na maioria delas.
+    WiFi.setTxPower(WIFI_POWER_8_5dBm);
     Serial.printf("Conectando a \"%s\"", cfg.ssid.c_str());
     for (int i = 0; i < 60 && WiFi.status() != WL_CONNECTED; i++) {
       delay(250);
@@ -312,6 +345,7 @@ void connectWiFi() {
   // Sem rede: cria a rede de configuração (e continua tentando a rede cadastrada)
   WiFi.mode(cfg.ssid.length() > 0 ? WIFI_AP_STA : WIFI_AP);
   WiFi.softAP(AP_SSID, AP_PASS);
+  WiFi.setTxPower(WIFI_POWER_8_5dBm);
   apMode = true;
   Serial.printf("Rede de configuracao: %s / %s -> http://%s\n", AP_SSID, AP_PASS,
                 WiFi.softAPIP().toString().c_str());
@@ -516,6 +550,7 @@ void drawRingingScreen() {
 
 // ---------- Telinha OLED da placa: endereço da página de ajustes ----------
 void updateOled() {
+  if (!oledOk) return;
   oled.clearBuffer();
   struct tm t;
   oled.setFont(u8g2_font_6x10_tr);
@@ -581,6 +616,15 @@ void handleRoot() {
     p += F("</b>");
   } else {
     p += F("<b>Sem conexão.</b> Use uma rede de 2,4 GHz.");
+    if (lastWifiError.length() > 0) {
+      p += F("<br>Última falha: ");
+      p += htmlEscape(lastWifiError);
+    }
+    if (visibleNetworks.length() > 0) {
+      p += F("<br>Redes que a placa enxerga:<pre>");
+      p += htmlEscape(visibleNetworks);
+      p += F("</pre>");
+    }
   }
   p += F("</p><label>Rede <input type='text' name='ssid' maxlength='32' value='");
   p += htmlEscape(cfg.ssid);
@@ -684,13 +728,32 @@ void setup() {
 
   loadSettings();
 
-  oled.begin();
-  oled.clearBuffer();
-  oled.setFont(u8g2_font_6x10_tr);
-  oled.drawStr(0, 12, "Iniciando");
-  oled.sendBuffer();
+  // Telinha OLED: só usa se ela responder no I2C (evita a enxurrada de erros "i2c transmit failed")
+  Wire.begin(OLED_SDA, OLED_SCL);
+  Serial.print("I2C (OLED) nos pinos SDA=5/SCL=6, enderecos encontrados:");
+  for (uint8_t addr = 1; addr < 127; addr++) {
+    Wire.beginTransmission(addr);
+    if (Wire.endTransmission() == 0) Serial.printf(" 0x%02X", addr);
+  }
+  Serial.println();
+  Wire.beginTransmission(0x3C);
+  oledOk = (Wire.endTransmission() == 0);
+  Serial.println(oledOk ? "OLED: OK" : "OLED: nao encontrado (segue sem a telinha)");
+  if (oledOk) {
+    oled.begin();
+    oled.clearBuffer();
+    oled.setFont(u8g2_font_6x10_tr);
+    oled.drawStr(0, 12, "Iniciando");
+    oled.sendBuffer();
+  }
 
-  SPI.begin(EPD_SCK, -1, EPD_MOSI, EPD_CS);
+  // Pinos de controle do e-paper como saída antes do init (evita os avisos "IO x is not set as GPIO")
+  pinMode(EPD_CS, OUTPUT);
+  digitalWrite(EPD_CS, HIGH);
+  pinMode(EPD_DC, OUTPUT);
+  pinMode(EPD_RST, OUTPUT);
+  digitalWrite(EPD_RST, HIGH);
+  SPI.begin(EPD_SCK, -1, EPD_MOSI, -1);   // CS controlado pela biblioteca, não pelo SPI
   display.init(115200, true, 2, false);  // reset curto (2 ms) recomendado p/ módulos WeAct
   display.setRotation(DISPLAY_ROTATION);
   display.setTextColor(GxEPD_BLACK);
